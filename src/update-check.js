@@ -117,10 +117,12 @@ function evaluateRelease (release, currentVersion, { config, platform, arch, app
   // A release that did not rebuild this platform may carry the previous installer
   // forward. Offering it would announce a version that "Update now" then refuses to
   // install, so an installer older than the tag means nothing new for this machine.
-  // No installer at all falls through unchanged.
+  // No installer at all is the same: a release whose build for this machine failed
+  // and was left out (PearOffice 1.1.15 on macOS, 2026-12-12) has nothing to install,
+  // and the banner would end in "download it yourself" with nothing to download.
   const picked = selectAsset(assets, { config, platform, arch, appImage })
   const builtFor = picked && versionInName(picked.name)
-  if (builtFor && builtFor !== bare) {
+  if (!picked || (builtFor && builtFor !== bare)) {
     return { available: false, current: currentVersion, latest: bare, reason: 'no-build-for-platform' }
   }
   return {
