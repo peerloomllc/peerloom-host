@@ -13,6 +13,10 @@ const {
 const { PEAROFFICE, PEARTUNE } = require('./update-configs')
 
 const config = PEARTUNE
+
+// A full set of PearTune installers for version v, so a release is offered on any
+// machine the test runs on.
+const installers = (v) => [`PearTune-Setup-${v}.exe`, `PearTune-${v}.AppImage`, `peartune-desktop_${v}_amd64.deb`, `PearTune-${v}.dmg`, `PearTune-${v}-arm64.dmg`].map(name => ({ name }))
 const noFs = { existsSync: () => false }
 
 test('version compare handles the tag shapes releases actually use', () => {
@@ -39,7 +43,7 @@ test('drafts and pre-releases are not offered', () => {
 })
 
 test('a real newer release reports the version and where to get it', () => {
-  const r = evaluateRelease({ tag_name: 'v1.1.0', html_url: 'https://github.com/peerloomllc/peartune/releases/tag/v1.1.0', published_at: '2026-08-01T00:00:00Z' }, '1.0.0', { config })
+  const r = evaluateRelease({ tag_name: 'v1.1.0', html_url: 'https://github.com/peerloomllc/peartune/releases/tag/v1.1.0', published_at: '2026-08-01T00:00:00Z', assets: installers('1.1.0') }, '1.0.0', { config })
   assert.equal(r.available, true)
   assert.equal(r.latest, '1.1.0', 'the v is stripped for display')
   assert.match(r.htmlUrl, /releases\/tag\/v1\.1\.0$/)
@@ -58,8 +62,8 @@ test('the release assets are carried through, trimmed, for "Update now" to plan 
     { name: 'PearTune-Setup-1.1.0.exe', browser_download_url: 'https://x/exe' },
     { name: 'PearTune-Setup-1.1.0.exe.sha256', browser_download_url: 'https://x/sha' }
   ])
-  // No assets must give an empty list, because the applier iterates it.
-  assert.deepEqual(evaluateRelease({ tag_name: 'v1.1.0' }, '1.0.0', { config }).assets, [])
+  // No assets means nothing to install, so nothing is offered.
+  assert.equal(evaluateRelease({ tag_name: 'v1.1.0' }, '1.0.0', { config }).available, false)
 })
 
 // A release that skips a desktop platform may carry the previous installer forward.
@@ -83,6 +87,18 @@ test('an installer older than the tag is not offered as an update', () => {
   }
 })
 
+// A release whose build for this machine failed is published without it. Nothing
+// can be installed, so nothing is offered. (PearOffice 1.1.15 on macOS, 2026-12-12.)
+test('a release with no installer for this machine is not offered', () => {
+  const release = { tag_name: 'v1.0.12', assets: [{ name: 'peartune-v1.0.12.apk' }, { name: 'PearTune-Setup-1.0.12.exe' }] }
+  for (const opts of [{ platform: 'darwin', arch: 'arm64' }, { platform: 'darwin', arch: 'x64' }, { platform: 'linux', appImage: '/x.AppImage' }, { platform: 'linux', appImage: '' }]) {
+    const r = evaluateRelease(release, '1.0.11', { config, ...opts })
+    assert.equal(r.available, false, `offered with no installer on ${JSON.stringify(opts)}`)
+    assert.equal(r.reason, 'no-build-for-platform')
+  }
+  assert.equal(evaluateRelease(release, '1.0.11', { config, platform: 'win32' }).available, true)
+})
+
 test('in a container the check is off, because the image owns updates there', () => {
   const fakeFs = { existsSync: (p) => p === '/.dockerenv' }
   assert.deepEqual(updatesDisabled({ config, env: {}, fs: fakeFs }), { disabled: true, reason: 'container' })
@@ -98,7 +114,7 @@ test('GitHub being down does not throw, and does not take back what we knew', as
     url: 'https://example.invalid/latest',
     fetchImpl: async () => {
       call++
-      if (call === 1) return { ok: true, json: async () => ({ tag_name: 'v1.2.0', html_url: 'u' }) }
+      if (call === 1) return { ok: true, json: async () => ({ tag_name: 'v1.2.0', html_url: 'u', assets: installers('1.2.0') }) }
       throw new Error('network down')
     }
   })
