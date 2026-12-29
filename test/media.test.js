@@ -473,3 +473,68 @@ test('a cancel for an unknown id is harmless in both orders', async (t) => {
   const res = await h.call('ping')
   assert.equal(res.kind, 'res')
 })
+
+// --- a connection that goes away ---------------------------------------------
+//
+// Over a real connection, with more to send than it can take: the host then waits for
+// room to send, which is where a stream used to stay behind.
+
+const createTestnet = require('hyperdht/testnet')
+const Protomux = require('protomux')
+
+const until = async (what, fn) => {
+  for (let i = 0; i < 250; i++) { if (fn()) return; await new Promise((r) => setTimeout(r, 20)) }
+  assert.fail('timed out waiting for: ' + what)
+}
+
+for (const [name, hangUp] of [
+  ['a cut from the host', (host, phone) => host.destroy()],
+  ['a drop from the phone', (host, phone) => phone.destroy()]
+]) {
+  test('A CLOSED CONNECTION STOPS EVERY STREAM: ' + name, async (t) => {
+    const testnet = await createTestnet(3)
+    t.after(() => testnet.destroy())
+    const libraryId = protocol.ids.libraryId(hcrypto.keyPair().publicKey)
+    const sources = []
+    let read = 0
+    let closed = false
+    let openLate
+    const late = new Promise((resolve) => { openLate = resolve })
+    let host = null
+    const server = testnet.createNode().createServer((conn) => {
+      host = conn
+      conn.on('error', () => {})
+      serveMedia({
+        protocol,
+        conn,
+        libraryId,
+        grant: fakeGrant(),
+        openStream: async ({ slow }) => {
+          if (slow) await late
+          const source = new Readable({
+            read (cb) { read++; this.push(b4a.alloc(64 * 1024, 7)); setImmediate(cb) }
+          })
+          sources.push(source)
+          return source
+        },
+        log: (what) => { if (what === 'media:channel-closed') closed = true }
+      })
+    })
+    await server.listen()
+    const phone = testnet.createNode().connect(server.address().publicKey)
+    phone.on('error', () => {})
+    const built = protocol.channels.mediaChannel(Protomux.from(phone), { id: b4a.from(libraryId) })
+    built.channel.open()
+    for (let id = 1; id <= 4; id++) built.messages.req.send({ id, method: 'media.stream', params: {} })
+    built.messages.req.send({ id: 5, method: 'media.stream', params: { slow: true } })
+    await until('four streams', () => sources.length === 4)
+    await until('bytes to flow', () => read > 200)
+    assert.ok(sources.every((s) => !s.destroyed))
+
+    hangUp(host, phone)
+    await until('the channel to close', () => closed)
+    await until('the four sources to stop', () => sources.every((s) => s.destroyed))
+    openLate()
+    await until('the one still opening to stop', () => sources.length === 5 && sources[4].destroyed)
+  })
+}

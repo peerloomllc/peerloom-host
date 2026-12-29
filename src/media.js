@@ -120,7 +120,16 @@ function serveMedia ({
   // Do not hand-roll addMessage here - see the note in that file.
   const built = protocol.channels.mediaChannel(mux, {
     id: b4a.from(libraryId),
-    onclose: () => { unregisterPresence(); log('media:channel-closed') },
+    onclose: () => {
+      unregisterPresence()
+      // Nobody is left to read these. Destroying the source is what frees the work
+      // behind it, the same as a cancel.
+      for (const live of liveStreams.values()) {
+        live.cancelled = true
+        try { live.source.destroy?.() } catch {}
+      }
+      log('media:channel-closed')
+    },
     onreq: async (m) => {
       try {
         await dispatch(m)
@@ -186,12 +195,17 @@ function serveMedia ({
   // full; pushing a whole film through regardless would balloon memory on a
   // Pi-class host. Wait for drain before the next frame.
   function drain () {
-    return new Promise(resolve => conn.once('drain', resolve))
+    return new Promise(resolve => {
+      if (conn.destroyed) return resolve()
+      const go = () => { conn.off('drain', go); conn.off('close', go); resolve() }
+      conn.once('drain', go)
+      conn.once('close', go)
+    })
   }
 
   async function pipeStream (id, stream) {
     // The cancel already arrived while the stream was opening. Kill it at birth.
-    if (preCancelled.delete(id)) {
+    if (preCancelled.delete(id) || channel.closed) {
       try { stream.destroy?.() } catch {}
       log('media:cancelled', { id, at: 'open' })
       return
