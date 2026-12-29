@@ -11,11 +11,11 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 
 const {
-  selectAsset, versionInName, planApply, downloadAndVerify, sha256File, parseSha256Sidecar,
+  selectAsset, versionInName, planApply, downloadAndVerify, sha256File, signedDigest,
   parseCodesignTeam, macAppRoot, detectSupervisor, applyUpdate, UpdateApplier, defaultExec,
   VerifyError, NeedsManualError, APPLIERS
 } = require('../src/update-apply')
-const { PEAROFFICE, PEARTUNE } = require('./update-configs')
+const { PEAROFFICE, PEARTUNE, signingKey, sign } = require('./update-configs')
 
 const config = PEARTUNE
 
@@ -32,7 +32,8 @@ const NAMES = [
 ]
 const withSidecars = (names, host = 'https://example.test') => names.flatMap(name => ([
   { name, browser_download_url: `${host}/${name}` },
-  { name: name + '.sha256', browser_download_url: `${host}/${name}.sha256` }
+  { name: name + '.sha256', browser_download_url: `${host}/${name}.sha256` },
+  { name: name + '.sha256.sig', browser_download_url: `${host}/${name}.sha256.sig` }
 ]))
 const ASSETS = withSidecars(NAMES)
 
@@ -81,11 +82,28 @@ test('the plan names the applier the artifact implies', () => {
   assert.equal(planApply(UPDATE, ASSETS, { config, platform: 'linux', appImage: '' }).applier, 'deb')
 })
 
-test('sidecar parsing takes the digest out of a real shasum line', () => {
+test('no signature means no apply', () => {
+  const noSig = ASSETS.filter(a => !a.name.endsWith('.sig'))
+  assert.throws(() => planApply(UPDATE, noSig, { config, platform: 'win32' }),
+    (e) => e instanceof VerifyError && /no signature/.test(e.message))
+})
+
+test('only a checksum we signed, for this very file, gives a digest', () => {
+  const name = 'PearTune-1.1.0.AppImage'
   const d = 'a'.repeat(64)
-  assert.equal(parseSha256Sidecar(`${d}  PearTune-1.1.0.AppImage\n`), d)
-  assert.equal(parseSha256Sidecar('not a digest'), null)
-  assert.equal(parseSha256Sidecar(null), null)
+  const line = `${d}  ${name}\n`
+  const refused = (sidecar, signature, key = signingKey) => assert.throws(
+    () => signedDigest({ name, sidecar, signature, signingKey: key }), (e) => e.code === 'VERIFY_FAILED')
+  assert.equal(signedDigest({ name, sidecar: line, signature: sign(line), signingKey }), d)
+  refused(line, '')
+  refused(line, 'not a signature')
+  refused(`${'b'.repeat(64)}  ${name}\n`, sign(line))
+  // Signed, but not with the release key.
+  assert.throws(() => signedDigest({ name, sidecar: line, signature: sign(line) }), (e) => e.code === 'VERIFY_FAILED')
+  // An older build renamed to look like the new one still has its own name in the signed text.
+  const old = `${d}  PearTune-1.0.0.AppImage\n`
+  refused(old, sign(old))
+  refused('not a digest', sign('not a digest'))
 })
 
 // --- download and verify, against a stubbed fetch -------------------------------
@@ -104,15 +122,20 @@ function stubFetch (bodyByUrl, seen = []) {
   }
 }
 
+function signed (digest, name) {
+  const line = `${digest}  ${name}\n`
+  return { 'u://a.sha256': line, 'u://a.sig': sign(line) }
+}
+
 test('a good download verifies and is kept', async () => {
   const body = 'pretend installer bytes'
   const digest = crypto.createHash('sha256').update(body).digest('hex')
-  const plan = { name: 'PearTune-Setup-1.1.0.exe', url: 'u://a', sha256Url: 'u://a.sha256' }
+  const plan = { name: 'PearTune-Setup-1.1.0.exe', url: 'u://a', sha256Url: 'u://a.sha256', sigUrl: 'u://a.sig' }
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-dl-'))
   const r = await downloadAndVerify(plan, {
     config,
     workDir,
-    fetchImpl: stubFetch({ 'u://a': body, 'u://a.sha256': `${digest}  ${plan.name}\n` })
+    fetchImpl: stubFetch({ 'u://a': body, ...signed(digest, plan.name) })
   })
   assert.equal(r.digest, digest)
   assert.ok(fs.existsSync(r.file))
@@ -123,45 +146,40 @@ test('a good download verifies and is kept', async () => {
 test('a tampered download is rejected and deleted', async () => {
   // Reporting the problem is not enough: nothing may be left on disk for something
   // later to run.
-  const plan = { name: 'PearTune-Setup-1.1.0.exe', url: 'u://a', sha256Url: 'u://a.sha256' }
+  const plan = { name: 'PearTune-Setup-1.1.0.exe', url: 'u://a', sha256Url: 'u://a.sha256', sigUrl: 'u://a.sig' }
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-dl-'))
   const wrong = crypto.createHash('sha256').update('what we EXPECTED').digest('hex')
   await assert.rejects(
     () => downloadAndVerify(plan, {
       config,
       workDir,
-      fetchImpl: stubFetch({ 'u://a': 'TAMPERED BYTES', 'u://a.sha256': `${wrong}  ${plan.name}\n` })
+      fetchImpl: stubFetch({ 'u://a': 'TAMPERED BYTES', ...signed(wrong, plan.name) })
     }),
     (e) => e.code === 'VERIFY_FAILED' && /mismatch/.test(e.message))
   assert.ok(!fs.existsSync(path.join(workDir, plan.name)), 'a rejected artifact must not be left on disk')
   fs.rmSync(workDir, { recursive: true, force: true })
 })
 
-test('a missing or unreadable sidecar refuses, it does not skip verification', async () => {
-  const plan = { name: 'x.exe', url: 'u://a', sha256Url: 'u://missing' }
+test('a missing sidecar or signature refuses, it does not skip verification', async () => {
+  const plan = { name: 'x.exe', url: 'u://a', sha256Url: 'u://a.sha256', sigUrl: 'u://a.sig' }
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-dl-'))
-  await assert.rejects(
-    () => downloadAndVerify(plan, { config, workDir, fetchImpl: stubFetch({ 'u://a': 'bytes' }) }),
-    (e) => e.code === 'VERIFY_FAILED' && /sidecar http 404/.test(e.message))
-
-  await assert.rejects(
-    () => downloadAndVerify(plan, {
-      config,
-      workDir,
-      fetchImpl: stubFetch({ 'u://a': 'bytes', 'u://missing': 'this is not a digest' })
-    }),
-    (e) => e.code === 'VERIFY_FAILED' && /unparseable/.test(e.message))
+  const get = (urls) => downloadAndVerify(plan, { config, workDir, fetchImpl: stubFetch({ 'u://a': 'bytes', ...urls }) })
+  const good = signed(crypto.createHash('sha256').update('bytes').digest('hex'), 'x.exe')
+  await assert.rejects(() => get({}), (e) => e.code === 'VERIFY_FAILED' && /sidecar http 404/.test(e.message))
+  await assert.rejects(() => get({ 'u://a.sha256': good['u://a.sha256'] }), (e) => e.code === 'VERIFY_FAILED' && /signature http 404/.test(e.message))
+  await assert.rejects(() => get({ ...good, 'u://a.sig': 'x' }), (e) => e.code === 'VERIFY_FAILED' && /not signed by PeerLoom/.test(e.message))
+  await get(good)
   fs.rmSync(workDir, { recursive: true, force: true })
 })
 
 test('downloads name the app, and the temp folder is named after it', async () => {
   const body = 'bytes'
   const digest = crypto.createHash('sha256').update(body).digest('hex')
-  const plan = { name: 'PearOffice-Setup-0.2.0.exe', url: 'u://a', sha256Url: 'u://a.sha256' }
+  const plan = { name: 'PearOffice-Setup-0.2.0.exe', url: 'u://a', sha256Url: 'u://a.sha256', sigUrl: 'u://a.sig' }
   const seen = []
-  const r = await downloadAndVerify(plan, { config: PEAROFFICE, fetchImpl: stubFetch({ 'u://a': body, 'u://a.sha256': digest }, seen) })
+  const r = await downloadAndVerify(plan, { config: PEAROFFICE, fetchImpl: stubFetch({ 'u://a': body, ...signed(digest, plan.name) }, seen) })
   assert.match(path.basename(r.dir), /^pearoffice-update-/)
-  assert.deepEqual(seen.map(s => s.ua), ['pearoffice', 'pearoffice'])
+  assert.deepEqual(seen.map(s => s.ua), ['pearoffice', 'pearoffice', 'pearoffice'])
   fs.rmSync(r.dir, { recursive: true, force: true })
 })
 
@@ -317,6 +335,12 @@ test('the Windows installer is launched detached through WMI', async () => {
   assert.equal(out.needsQuit, undefined)
 })
 
+test('an apostrophe in the Windows path does not end the PowerShell string', async () => {
+  const r = recorder()
+  await applyUpdate({ applier: 'windows', version: '1.1.0' }, { config, file: "C:\\Users\\O'Neil\\x.exe", exec: r.exec })
+  assert.match(r.calls[0], /CommandLine='"C:\\Users\\O''Neil\\x\.exe" \/S'/)
+})
+
 test('the unwired paths throw instead of reporting a success they did not have', async () => {
   await assert.rejects(
     () => applyUpdate({ applier: 'deb', version: '1.1.0' }, { config, file: '/tmp/x', exec: async () => '', fsImpl: { existsSync: () => false } }),
@@ -336,7 +360,10 @@ const RELEASE = { available: true, latest: '1.1.0', current: '1.0.0', htmlUrl: '
 
 function urlsFor (assets, body, digest) {
   const urls = {}
-  for (const a of assets) urls[a.browser_download_url] = a.name.endsWith('.sha256') ? `${digest}  x\n` : body
+  for (const a of assets) {
+    const line = `${digest}  ${a.name.replace(/\.sha256(\.sig)?$/, '')}\n`
+    urls[a.browser_download_url] = a.name.endsWith('.sha256') ? line : a.name.endsWith('.sig') ? sign(line) : body
+  }
   return urls
 }
 
@@ -378,8 +405,7 @@ test('nothing happening must never look like it worked', async () => {
 })
 
 test('a tampered download reports error, distinctly from needs-manual', async () => {
-  const urls = {}
-  for (const a of ASSETS) urls[a.browser_download_url] = a.name.endsWith('.sha256') ? `${'b'.repeat(64)}  x\n` : 'TAMPERED'
+  const urls = urlsFor(ASSETS, 'TAMPERED', 'b'.repeat(64))
   const r = recorder({ 'systemctl --user is-active': 'active\n' })
   const applier = new UpdateApplier({
     config, getUpdate: () => RELEASE, platform: 'linux', target: '/home/tim/PearTune.AppImage', exec: r.exec, fetchImpl: stubFetch(urls)
@@ -780,8 +806,7 @@ test('the download folder is removed once the update is installed', async () => 
 
 test('the download folder is removed after a failed verify too', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plh-dl-'))
-  const urls = {}
-  for (const a of ASSETS) urls[a.browser_download_url] = a.name.endsWith('.sha256') ? `${'b'.repeat(64)}  x\n` : 'TAMPERED'
+  const urls = urlsFor(ASSETS, 'TAMPERED', 'b'.repeat(64))
   const r = recorder({ 'systemctl --user is-active': 'active\n' })
   const applier = new UpdateApplier({ config, getUpdate: () => RELEASE, platform: 'linux', target: '/home/tim/PearTune.AppImage', exec: r.exec, fetchImpl: stubFetch(urls), tmpDir })
   assert.equal((await applier.apply()).status, 'error')
@@ -819,6 +844,7 @@ test('old download folders are cleared on the next start, young ones kept', () =
 
 // A service that runs as a person hands a .pkg to a root helper (PeerLoom Seeder).
 const PKG_CONFIG = {
+  signingKey,
   slug: 'peerloom-seeder',
   repo: 'peerloomllc/peerloom-seeder',
   assets: { darwinArm64: /^PeerLoomSeeder-.*-arm64\.pkg$/, darwinX64: /^PeerLoomSeeder-.*-x64\.pkg$/ },
@@ -860,7 +886,7 @@ test('an applied .pkg keeps its download for the helper', async () => {
     ok: true,
     status: 200,
     arrayBuffer: async () => body,
-    text: async () => digest + '  ' + name + '\n'
+    text: async () => url.endsWith('.sig') ? sign(digest + '  ' + name + '\n') : digest + '  ' + name + '\n'
   })
   const update = { available: true, latest: '1.1.0', current: '1.0.0', assets: withSidecars([name]) }
   const applier = new UpdateApplier({ config: cfg, getUpdate: () => update, platform: 'darwin', arch: 'arm64', exec: async () => '', fetchImpl, tmpDir })

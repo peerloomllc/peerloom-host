@@ -4,7 +4,15 @@
 // hard-coded before it moved here, to prove it can migrate without behaviour change.
 // PEAROFFICE is the first app written against the shared version.
 
+const crypto = require('crypto')
+
+// A key of the tests' own, in place of the release scripts' key.
+const keys = crypto.generateKeyPairSync('ed25519')
+const signingKey = keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
+const sign = (text) => crypto.sign(null, Buffer.from(text), keys.privateKey).toString('base64') + '\n'
+
 const PEAROFFICE = {
+  signingKey,
   name: 'PearOffice',
   slug: 'pearoffice',
   repo: 'peerloomllc/pearoffice-releases',
@@ -22,6 +30,7 @@ const PEAROFFICE = {
 }
 
 const PEARTUNE = {
+  signingKey,
   name: 'PearTune',
   slug: 'peartune-host',
   repo: 'peerloomllc/peartune',
@@ -44,4 +53,4 @@ const PEARTUNE = {
   windows: { service: 'PearTuneHost', installerArgs: ['/S'] }
 }
 
-module.exports = { PEAROFFICE, PEARTUNE }
+module.exports = { PEAROFFICE, PEARTUNE, signingKey, sign }

@@ -181,6 +181,30 @@ test('the right password mints a session; the session opens the dashboard', asyn
   assert.equal(await page.text(), 'dashboard')
 })
 
+test('a session ends after 7 days, whatever the browser keeps', async (t) => {
+  const { server, base } = await serverWith('hunter2')
+  t.after(() => server.close())
+  const login = await fetch(base + '/api/login', { method: 'POST', body: JSON.stringify({ password: 'hunter2' }) })
+  const cookie = login.headers.get('set-cookie').split(';')[0]
+  const open = async () => (await fetch(base + '/api/status', { headers: { cookie } })).status
+  const day = 24 * 60 * 60 * 1000
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 7 * day - 60_000 })
+  assert.equal(await open(), 200)
+  t.mock.timers.setTime(Date.now() + 120_000)
+  assert.equal(await open(), 401)
+})
+
+test('waiting out the lockout does not buy five fresh tries', async (t) => {
+  const { server, base } = await serverWith('hunter2')
+  t.after(() => server.close())
+  const guess = async () => (await fetch(base + '/api/login', { method: 'POST', body: JSON.stringify({ password: 'x' }) })).status
+  for (let i = 0; i < 5; i++) assert.equal(await guess(), 401)
+  assert.equal(await guess(), 429)
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 61_000 })
+  assert.equal(await guess(), 401)
+  assert.equal(await guess(), 429)
+})
+
 test('the WRONG password does not authenticate', async (t) => {
   const { server, base } = await serverWith('hunter2')
   t.after(() => server.close())
