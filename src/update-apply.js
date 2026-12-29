@@ -7,11 +7,10 @@
 // same config object update-check.js takes (see README.md). Node built-ins only, so
 // an app can copy just these two files.
 //
-// THE TRUST BOUNDARY is HTTPS to the app's own releases repo plus the `.sha256`
-// sidecar published beside every artifact. No sidecar, no apply. On macOS the
-// Developer ID team of the .app inside the .dmg is checked as well. Signing the
-// Windows and Linux artifacts is future hardening, and is required before any apply
-// that does not start with a person clicking a button.
+// THE TRUST BOUNDARY is PeerLoom's signing key. Every artifact has a `.sha256` sidecar,
+// and the release scripts sign that sidecar (`<artifact>.sha256.sig`). No valid
+// signature, no apply. On macOS the Developer ID team of the .app inside the .dmg is
+// checked as well.
 //
 // Verification is by digest of the file actually on disk. A download that returned
 // 200 proves nothing about the bytes.
@@ -20,6 +19,10 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const crypto = require('crypto')
+
+// The public half of the key the release scripts sign with (peerloom-release,
+// release_sign_checksum). The private half is on the release computer only.
+const SIGNING_KEY = 'MCowBQYDK2VwAyEA5zi+H7/urjWacBp9CSJCxa1urBXJbFLxtye771zJ+7Q='
 
 class VerifyError extends Error {
   constructor (msg) { super(msg); this.code = 'VERIFY_FAILED' }
@@ -48,11 +51,17 @@ function matches (matcher, name) {
   return false
 }
 
-// Pull the 64-hex digest out of a `<hex>  <filename>` shasum sidecar.
-function parseSha256Sidecar (text) {
-  if (typeof text !== 'string') return null
-  const m = text.trim().match(/\b([0-9a-f]{64})\b/i)
-  return m ? m[1].toLowerCase() : null
+// The digest of `name` from its `<hex>  <filename>` sidecar, once the signature over that
+// text is good (base64 Ed25519). The signed text carries the file name, and with it the
+// app and version, so another file's checksum does not pass for this one.
+function signedDigest ({ name, sidecar, signature, signingKey = SIGNING_KEY }) {
+  const key = crypto.createPublicKey({ key: Buffer.from(signingKey, 'base64'), format: 'der', type: 'spki' })
+  if (!crypto.verify(null, Buffer.from(sidecar), key, Buffer.from(signature, 'base64'))) {
+    throw new VerifyError(`the checksum of ${name} is not signed by PeerLoom`)
+  }
+  const m = sidecar.match(/^([0-9a-f]{64})  (.+)\n?$/)
+  if (!m || m[2] !== name) throw new VerifyError(`the signed checksum is not for ${name}`)
+  return m[1]
 }
 
 function sha256File (file) {
@@ -77,7 +86,7 @@ function sha256File (file) {
 // am I?". Guessing would offer a .deb to an AppImage user and install a second copy.
 function selectAsset (assets, { config, platform = process.platform, arch = process.arch, appImage = process.env.APPIMAGE } = {}) {
   const want = checkConfig(config).assets
-  const list = (assets || []).filter(a => a && typeof a.name === 'string' && !/\.sha256$/i.test(a.name))
+  const list = (assets || []).filter(a => a && typeof a.name === 'string' && !/\.(sha256|sig)$/i.test(a.name))
   const by = (matcher) => list.find(a => matches(matcher, a.name))
 
   let asset = null
@@ -86,12 +95,13 @@ function selectAsset (assets, { config, platform = process.platform, arch = proc
   else if (platform === 'linux') asset = appImage ? by(want.appImage) : by(want.deb)
   if (!asset) return null
 
-  // The sidecar is a separate asset named "<artifact>.sha256".
-  const sha = (assets || []).find(a => a && a.name === asset.name + '.sha256')
+  // The sidecar and its signature are separate assets named after the artifact.
+  const urlOf = (name) => ((assets || []).find(a => a && a.name === name) || {}).browser_download_url || null
   return {
     name: asset.name,
     url: asset.browser_download_url || null,
-    sha256Url: sha ? (sha.browser_download_url || null) : null
+    sha256Url: urlOf(asset.name + '.sha256'),
+    sigUrl: urlOf(asset.name + '.sha256.sig')
   }
 }
 
@@ -111,6 +121,7 @@ function planApply (update, assets, { config, platform = process.platform, arch 
   if (!picked) throw new Error(`no asset for this platform (${platform}/${arch})`)
   if (!picked.url) throw new Error(`asset ${picked.name} has no download url`)
   if (!picked.sha256Url) throw new VerifyError(`asset ${picked.name} has no .sha256 sidecar - refusing to apply an unverifiable download`)
+  if (!picked.sigUrl) throw new VerifyError(`asset ${picked.name} has no signature - refusing to apply an unverifiable download`)
 
   // Does the artifact carry the version we claim to install? selectAsset matches on
   // the shape of the name, not the version, so a release that tags a new version but
@@ -140,8 +151,8 @@ async function download (url, dest, { fetchImpl, userAgent = 'peerloom-update' }
   return dest
 }
 
-// Download the artifact and its sidecar and prove the bytes on disk match. On a
-// mismatch the file is deleted, so nothing later can pick up a rejected artifact.
+// Download the artifact, its sidecar and the sidecar's signature, and prove the bytes on
+// disk match. On a mismatch the file is deleted, so nothing later can pick up a rejected artifact.
 async function downloadAndVerify (plan, { config, workDir, fetchImpl } = {}) {
   checkConfig(config)
   const dir = workDir || fs.mkdtempSync(path.join(os.tmpdir(), `${config.slug}-update-`))
@@ -151,10 +162,14 @@ async function downloadAndVerify (plan, { config, workDir, fetchImpl } = {}) {
   await download(plan.url, file, { fetchImpl, userAgent })
 
   const doFetch = fetchImpl || globalThis.fetch
-  const res = await doFetch(plan.sha256Url, { redirect: 'follow', headers: { 'user-agent': userAgent } })
-  if (!res.ok) throw new VerifyError(`sha256 sidecar http ${res.status}`)
-  const expected = parseSha256Sidecar(await res.text())
-  if (!expected) throw new VerifyError('unparseable sha256 sidecar')
+  const text = async (url, what) => {
+    const res = await doFetch(url, { redirect: 'follow', headers: { 'user-agent': userAgent } })
+    if (!res.ok) throw new VerifyError(`${what} http ${res.status}`)
+    return res.text()
+  }
+  const sidecar = await text(plan.sha256Url, 'sha256 sidecar')
+  const signature = await text(plan.sigUrl, 'signature')
+  const expected = signedDigest({ name: plan.name, sidecar, signature, signingKey: config.signingKey })
 
   const actual = await sha256File(file)
   if (actual !== expected) {
@@ -255,7 +270,9 @@ const APPLIERS = {
   windows: async ({ config, file, exec }) => {
     const windows = config.windows || {}
     const args = Array.isArray(windows.installerArgs) ? windows.installerArgs : ['/S']
-    const cmd = [`"${file}"`, ...args].join(' ')
+    // Doubled apostrophes, because the command sits in a single-quoted PowerShell string
+    // and an account name in the path may hold one.
+    const cmd = [`"${file}"`, ...args].join(' ').replace(/'/g, "''")
     await exec(['powershell', '-NoProfile', '-NonInteractive', '-Command',
       `Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='${cmd}'} | Out-Null`])
     // With a service, the installer stops it, replaces the files and starts it again.
@@ -513,7 +530,7 @@ module.exports = {
   download,
   downloadAndVerify,
   sha256File,
-  parseSha256Sidecar,
+  signedDigest,
   parseCodesignTeam,
   macAppRoot,
   detectSupervisor,

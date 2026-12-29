@@ -141,8 +141,8 @@ worklet on a phone. No iOS, no trap.
 ## Update check and apply
 
 `update-check` asks GitHub whether a newer release exists. `update-apply`
-downloads this machine's artifact, checks it against its `.sha256` sidecar and
-installs it. Both use Node built-ins only (and each other), so an app that does
+downloads this machine's artifact, checks it against its signed `.sha256` sidecar
+and installs it. Both use Node built-ins only (and each other), so an app that does
 not want the whole package can copy just these two files.
 
 Everything app-specific is one config object:
@@ -197,7 +197,8 @@ What the optional parts change:
 
 The check is off inside a container (`/.dockerenv`) or when
 `<PREFIX>_NO_UPDATE_CHECK` is set. It fails open: a GitHub error is recorded
-and never thrown. An apply refuses without a `.sha256` sidecar, deletes a file
+and never thrown. An apply refuses without a `.sha256` sidecar signed by the release
+scripts (`<artifact>.sha256.sig`, see peerloom-release), deletes a file
 whose digest does not match, refuses an installer older than the release tag and
 on macOS refuses a bundle signed by any team other than `mac.teamId`.
 

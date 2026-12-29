@@ -26,6 +26,8 @@ const { tighten } = require('./tighten')
 
 const MAX_FAILURES = 5
 const LOCKOUT_MS = 60_000
+const DAY_MS = 24 * 60 * 60 * 1000
+const SESSION_MS = 7 * DAY_MS
 const PASSWORD_FILE = 'dashboard-password'
 
 // `app` is the slug from createProtocol(). It names the session cookie, because a
@@ -47,7 +49,7 @@ function createDashboardAuth ({ app, password, envVar = null } = {}) {
     }
   }
 
-  const sessions = new Set()
+  const sessions = new Map() // session id -> when it ends
   const failures = new Map() // ip -> { count, until }
 
   // Hash both sides to a fixed width before comparing. timingSafeEqual THROWS on a
@@ -68,6 +70,8 @@ function createDashboardAuth ({ app, password, envVar = null } = {}) {
   }
 
   const noteFailure = (ip) => {
+    // Kept for a day, so waiting out the lockout does not buy five fresh tries.
+    for (const [other, f] of failures) if (Date.now() - f.until > DAY_MS) failures.delete(other)
     const f = failures.get(ip) || { count: 0, until: 0 }
     f.count += 1
     f.until = Date.now() + LOCKOUT_MS
@@ -86,7 +90,7 @@ function createDashboardAuth ({ app, password, envVar = null } = {}) {
     // Is this request allowed to touch the dashboard or its API?
     guard (req) {
       const sid = sessionOf(req)
-      return !!sid && sessions.has(sid)
+      return !!sid && Date.now() < (sessions.get(sid) || 0)
     },
 
     // Returns true if it handled the request itself (login, logout, or a 401).
@@ -118,13 +122,14 @@ function createDashboardAuth ({ app, password, envVar = null } = {}) {
 
           failures.delete(ip)
           const sid = crypto.randomBytes(24).toString('hex')
-          sessions.add(sid)
+          for (const [other, ends] of sessions) if (Date.now() >= ends) sessions.delete(other)
+          sessions.set(sid, Date.now() + SESSION_MS)
 
           res.writeHead(200, {
             'content-type': 'application/json',
             // HttpOnly: the page's own JS never needs to read this, and script that
             // does want to read it is exactly what we are defending against.
-            'set-cookie': `${COOKIE}=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800`
+            'set-cookie': `${COOKIE}=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}`
           })
           res.end(JSON.stringify({ ok: true }))
         })
@@ -176,10 +181,10 @@ function createDashboardAuth ({ app, password, envVar = null } = {}) {
     // it is not dumped onto the login page of the dashboard they are holding.
     // Returns how many browsers were logged out, so the page can say it.
     logoutEverywhere (keep = null) {
-      const kept = keep && sessions.has(keep)
-      const dropped = sessions.size - (kept ? 1 : 0)
+      const ends = keep && sessions.get(keep)
+      const dropped = sessions.size - (ends ? 1 : 0)
       sessions.clear()
-      if (kept) sessions.add(keep)
+      if (ends) sessions.set(keep, ends)
       return dropped
     }
   }
